@@ -1,2 +1,3 @@
 
-worker: python main.py
+telethon==1.42.0
+aiohttp>=3.9,<4
