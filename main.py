@@ -2,12 +2,21 @@
 import os
 import re
 import asyncio
+import hmac
+from pathlib import Path
+
+from aiohttp import web
+
 from telethon import TelegramClient
 from telethon.sessions import StringSession
-from telethon.errors import FloodWaitError
+from telethon.errors import (
+    FloodWaitError,
+    SessionPasswordNeededError
+)
 from telethon.tl.functions.contacts import SearchRequest
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.types import Channel
+
 
 # ==========================================
 # CONFIGURATION
@@ -15,17 +24,10 @@ from telethon.tl.types import Channel
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
-SESSION_STRING = os.environ["SESSION_STRING"]
+SETUP_PASSWORD = os.environ["SETUP_PASSWORD"]
 
-client = TelegramClient(
-    StringSession(SESSION_STRING),
-    API_ID,
-    API_HASH
-)
-
-# ==========================================
-# COURSE CODES
-# ==========================================
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
+SESSION_FILE = DATA_DIR / "telegram_session.txt"
 
 COURSES = """
 FAC1501 FAC1502 FAC1503 FAC1601 FAC1602
@@ -49,26 +51,313 @@ FAC4862 MAC4861 TAX4861 TAX4863
 
 COURSES = list(dict.fromkeys(COURSES.split()))
 
+pending = {}
+job_started = False
+job_finished = asyncio.Event()
+runner = None
+
+
 # ==========================================
-# MATCHING
+# SECURITY
+# ==========================================
+
+def authorized(data):
+    supplied = str(data.get("password", ""))
+
+    return hmac.compare_digest(
+        supplied,
+        SETUP_PASSWORD
+    )
+
+
+# ==========================================
+# LOGIN PAGE
+# ==========================================
+
+HTML = """
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Telegram Account Setup</title>
+<style>
+body {
+    background: #101827;
+    color: white;
+    font-family: Arial, sans-serif;
+    padding: 25px;
+}
+main {
+    max-width: 420px;
+    margin: 40px auto;
+}
+input, button {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 14px;
+    margin: 8px 0;
+    border-radius: 8px;
+    border: none;
+}
+button {
+    background: #229ED9;
+    color: white;
+    font-weight: bold;
+}
+#message {
+    margin-top: 15px;
+    overflow-wrap: anywhere;
+}
+</style>
+</head>
+<body>
+<main>
+<h2>Telegram Account Setup</h2>
+<p>Authenticate your Telegram account to start joining course groups.</p>
+
+<input id="password" type="password"
+placeholder="Setup password">
+
+<input id="phone" placeholder="Telegram phone number">
+
+<button onclick="sendCode()">Send Telegram Code</button>
+
+<hr>
+
+<input id="code" placeholder="Telegram verification code">
+
+<input id="twofa" type="password"
+placeholder="Two-step verification password (if enabled)">
+
+<button onclick="verify()">Verify and Start Joining</button>
+
+<p id="message"></p>
+</main>
+
+<script>
+async function request(path, payload) {
+    const response = await fetch(path, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(payload)
+    });
+
+    const result = await response.json();
+
+    if (!response.ok) {
+        throw new Error(result.message || "Request failed");
+    }
+
+    return result;
+}
+
+async function sendCode() {
+    const message = document.getElementById("message");
+    message.innerText = "Requesting Telegram code...";
+
+    try {
+        const result = await request("/send-code", {
+            password: document.getElementById("password").value,
+            phone: document.getElementById("phone").value
+        });
+
+        message.innerText = result.message;
+    } catch (e) {
+        message.innerText = e.message;
+    }
+}
+
+async function verify() {
+    const message = document.getElementById("message");
+    message.innerText = "Verifying account...";
+
+    try {
+        const result = await request("/verify", {
+            password: document.getElementById("password").value,
+            phone: document.getElementById("phone").value,
+            code: document.getElementById("code").value,
+            twofa: document.getElementById("twofa").value
+        });
+
+        message.innerText = result.message;
+    } catch (e) {
+        message.innerText = e.message;
+    }
+}
+</script>
+</body>
+</html>
+"""
+
+
+# ==========================================
+# WEB ROUTES
+# ==========================================
+
+async def home(request):
+    return web.Response(
+        text=HTML,
+        content_type="text/html"
+    )
+
+
+async def send_code(request):
+
+    data = await request.json()
+
+    if not authorized(data):
+        return web.json_response(
+            {"message": "Incorrect setup password"},
+            status=401
+        )
+
+    phone = str(data.get("phone", "")).strip()
+
+    if not phone:
+        return web.json_response(
+            {"message": "Enter your phone number"},
+            status=400
+        )
+
+    if phone in pending:
+        return web.json_response(
+            {"message": "A code request is already pending"},
+            status=409
+        )
+
+    client = TelegramClient(
+        StringSession(),
+        API_ID,
+        API_HASH
+    )
+
+    try:
+        await client.connect()
+
+        sent = await client.send_code_request(phone)
+
+        pending[phone] = {
+            "client": client,
+            "hash": sent.phone_code_hash
+        }
+
+        return web.json_response({
+            "message": "Code requested. Check Telegram for your login code."
+        })
+
+    except Exception as error:
+
+        await client.disconnect()
+
+        return web.json_response(
+            {"message": str(error)},
+            status=400
+        )
+
+
+async def verify(request):
+
+    global job_started
+
+    data = await request.json()
+
+    if not authorized(data):
+        return web.json_response(
+            {"message": "Incorrect setup password"},
+            status=401
+        )
+
+    phone = str(data.get("phone", "")).strip()
+    code = str(data.get("code", "")).strip()
+    password = str(data.get("twofa", ""))
+
+    if phone not in pending:
+        return web.json_response(
+            {"message": "Request a Telegram code first"},
+            status=400
+        )
+
+    if not code:
+        return web.json_response(
+            {"message": "Enter the Telegram code"},
+            status=400
+        )
+
+    entry = pending[phone]
+    client = entry["client"]
+
+    try:
+
+        try:
+            await client.sign_in(
+                phone=phone,
+                code=code,
+                phone_code_hash=entry["hash"]
+            )
+
+        except SessionPasswordNeededError:
+
+            if not password:
+                return web.json_response(
+                    {"message": "Enter your two-step verification password"},
+                    status=400
+                )
+
+            await client.sign_in(password=password)
+
+        # Save authenticated session
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+        SESSION_FILE.write_text(
+            client.session.save(),
+            encoding="utf-8"
+        )
+
+        try:
+            SESSION_FILE.chmod(0o600)
+        except OSError:
+            pass
+
+        pending.pop(phone, None)
+
+        if not job_started:
+            job_started = True
+            asyncio.create_task(run_job(client))
+
+        return web.json_response({
+            "message": "Telegram authenticated. Course group joining has started."
+        })
+
+    except Exception as error:
+
+        return web.json_response(
+            {"message": str(error)},
+            status=400
+        )
+
+
+# ==========================================
+# COURSE MATCHING
 # ==========================================
 
 def exact_match(title, code):
+
     pattern = (
         r"(?<![A-Z0-9])"
         + re.escape(code)
         + r"(?![A-Z0-9])"
     )
-    return bool(re.search(pattern, title.upper()))
+
+    return bool(
+        re.search(pattern, title.upper())
+    )
 
 
 # ==========================================
-# SEARCH TELEGRAM
+# GROUP SEARCH
 # ==========================================
 
-async def search_groups(code):
-
-    print(f"\nSearching for {code}...")
+async def search_groups(client, code):
 
     result = await client(
         SearchRequest(
@@ -84,11 +373,9 @@ async def search_groups(code):
         if not isinstance(chat, Channel):
             continue
 
-        # Only public Telegram supergroups
         if not chat.megagroup:
             continue
 
-        # Public username required
         if not chat.username:
             continue
 
@@ -102,7 +389,7 @@ async def search_groups(code):
 # JOIN GROUP
 # ==========================================
 
-async def join_group(group):
+async def join_group(client, group):
 
     try:
 
@@ -110,15 +397,15 @@ async def join_group(group):
             JoinChannelRequest(group)
         )
 
-        print(f"JOINED: {group.title}")
+        print(f"JOINED: {group.title}", flush=True)
 
         return True
 
     except FloodWaitError as error:
 
         print(
-            f"Telegram requested a wait of "
-            f"{error.seconds} seconds."
+            f"Telegram rate limit: waiting {error.seconds} seconds",
+            flush=True
         )
 
         await asyncio.sleep(error.seconds + 5)
@@ -129,15 +416,15 @@ async def join_group(group):
                 JoinChannelRequest(group)
             )
 
-            print(f"JOINED: {group.title}")
+            print(f"JOINED: {group.title}", flush=True)
 
             return True
 
         except Exception as retry_error:
 
             print(
-                f"FAILED: {group.title} - "
-                f"{retry_error}"
+                f"FAILED: {group.title}: {retry_error}",
+                flush=True
             )
 
             return False
@@ -145,145 +432,194 @@ async def join_group(group):
     except Exception as error:
 
         print(
-            f"FAILED: {group.title} - {error}"
+            f"FAILED: {group.title}: {error}",
+            flush=True
         )
 
         return False
 
 
 # ==========================================
-# MAIN PROGRAM
+# JOINING ENGINE
+# ==========================================
+
+async def run_job(client):
+
+    joined_count = 0
+    existing_count = 0
+    failed_count = 0
+    not_found_count = 0
+
+    try:
+
+        print("================================")
+        print("TELEGRAM COURSE AUTO JOINER")
+        print("================================")
+
+        dialogs = await client.get_dialogs(limit=None)
+
+        joined_ids = {
+            dialog.entity.id
+            for dialog in dialogs
+            if isinstance(dialog.entity, Channel)
+        }
+
+        for index, code in enumerate(COURSES, 1):
+
+            print(
+                f"\n[{index}/{len(COURSES)}] Searching {code}",
+                flush=True
+            )
+
+            try:
+
+                groups = await search_groups(client, code)
+
+                if not groups:
+
+                    print(
+                        f"NO PUBLIC MATCH: {code}",
+                        flush=True
+                    )
+
+                    not_found_count += 1
+                    await asyncio.sleep(3)
+                    continue
+
+                for group in groups:
+
+                    if group.id in joined_ids:
+
+                        print(
+                            f"ALREADY JOINED: {group.title}",
+                            flush=True
+                        )
+
+                        existing_count += 1
+                        continue
+
+                    success = await join_group(client, group)
+
+                    if success:
+                        joined_ids.add(group.id)
+                        joined_count += 1
+                    else:
+                        failed_count += 1
+
+                    await asyncio.sleep(5)
+
+                await asyncio.sleep(3)
+
+            except FloodWaitError as error:
+
+                print(
+                    f"Waiting {error.seconds} seconds",
+                    flush=True
+                )
+
+                await asyncio.sleep(error.seconds + 5)
+
+            except Exception as error:
+
+                print(
+                    f"COURSE ERROR {code}: {error}",
+                    flush=True
+                )
+
+                failed_count += 1
+                await asyncio.sleep(5)
+
+        print("\n================================")
+        print("PROCESS COMPLETED")
+        print("================================")
+        print(f"Courses: {len(COURSES)}")
+        print(f"Joined: {joined_count}")
+        print(f"Already joined: {existing_count}")
+        print(f"No matches: {not_found_count}")
+        print(f"Failed: {failed_count}")
+
+    finally:
+
+        await client.disconnect()
+        job_finished.set()
+
+
+# ==========================================
+# APPLICATION STARTUP
 # ==========================================
 
 async def main():
 
-    await client.connect()
+    global runner, job_started
 
-    if not await client.is_user_authorized():
-        raise RuntimeError(
-            "Telegram session is invalid or expired."
-        )
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-    me = await client.get_me()
+    app = web.Application(
+        client_max_size=1024 * 1024
+    )
 
-    print("\n================================")
-    print("TELEGRAM COURSE AUTO JOINER")
-    print("================================")
+    app.router.add_get("/", home)
+    app.router.add_post("/send-code", send_code)
+    app.router.add_post("/verify", verify)
 
-    print(f"Account: {me.first_name}")
-    print(f"Total unique courses: {len(COURSES)}")
+    runner = web.AppRunner(app)
 
-    # Get existing memberships
-    dialogs = await client.get_dialogs(limit=None)
+    await runner.setup()
 
-    joined_ids = {
-        dialog.entity.id
-        for dialog in dialogs
-        if isinstance(dialog.entity, Channel)
-    }
+    port = int(os.environ.get("PORT", 8080))
 
-    total_joined = 0
-    total_existing = 0
-    total_not_found = 0
-    total_failed = 0
+    site = web.TCPSite(
+        runner,
+        "0.0.0.0",
+        port
+    )
 
-    for index, code in enumerate(COURSES, start=1):
+    await site.start()
 
-        print(
-            f"\n[{index}/{len(COURSES)}] "
-            f"COURSE: {code}"
-        )
+    print(
+        f"Authentication page running on port {port}",
+        flush=True
+    )
 
-        try:
+    # Reuse saved session after deployment restart
+    if SESSION_FILE.exists():
 
-            groups = await search_groups(code)
+        session_string = SESSION_FILE.read_text(
+            encoding="utf-8"
+        ).strip()
 
-            if not groups:
+        if session_string:
 
-                print("NO MATCHING PUBLIC GROUP FOUND")
-
-                total_not_found += 1
-
-                await asyncio.sleep(3)
-                continue
-
-            # Join every matching group
-            for group in groups:
-
-                if group.id in joined_ids:
-
-                    print(
-                        f"ALREADY JOINED: {group.title}"
-                    )
-
-                    total_existing += 1
-
-                    continue
-
-                success = await join_group(group)
-
-                if success:
-
-                    joined_ids.add(group.id)
-                    total_joined += 1
-
-                else:
-
-                    total_failed += 1
-
-                # Respect Telegram request limits
-                await asyncio.sleep(5)
-
-            await asyncio.sleep(3)
-
-        except FloodWaitError as error:
-
-            print(
-                f"Telegram rate limit: "
-                f"waiting {error.seconds} seconds."
+            client = TelegramClient(
+                StringSession(session_string),
+                API_ID,
+                API_HASH
             )
 
-            await asyncio.sleep(error.seconds + 5)
+            await client.connect()
 
-        except Exception as error:
+            if await client.is_user_authorized():
 
-            print(
-                f"ERROR PROCESSING {code}: {error}"
-            )
+                print("Saved Telegram session restored.", flush=True)
 
-            total_failed += 1
+                job_started = True
+                asyncio.create_task(run_job(client))
 
-            await asyncio.sleep(5)
+            else:
 
-    # ======================================
-    # FINAL REPORT
-    # ======================================
+                print(
+                    "Saved session is no longer authorized. "
+                    "Authenticate again through the website.",
+                    flush=True
+                )
 
-    print("\n================================")
-    print("JOINING PROCESS COMPLETED")
-    print("================================")
+                await client.disconnect()
 
-    print(f"Courses processed: {len(COURSES)}")
-    print(f"Groups joined: {total_joined}")
-    print(f"Already joined: {total_existing}")
-    print(f"Courses without matches: {total_not_found}")
-    print(f"Failed attempts: {total_failed}")
+    # Keep the login page available until job completes
+    await job_finished.wait()
 
-    await client.disconnect()
+    await runner.cleanup()
 
-
-# ==========================================
-# EXECUTION
-# ==========================================
 
 if __name__ == "__main__":
-
-    try:
-        asyncio.run(main())
-
-    except KeyboardInterrupt:
-        print("Program interrupted.")
-
-    except Exception as error:
-        print(f"PROGRAM ERROR: {error}")
-        raise
+    asyncio.run(main())
