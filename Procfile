@@ -1,3 +1,2 @@
 
-telethon==1.42.0
-aiohttp>=3.9,<4
+web: python main.py
