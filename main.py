@@ -8,6 +8,7 @@ from pathlib import Path
 from aiohttp import web
 from telethon import TelegramClient
 from telethon.sessions import StringSession
+from course_groups import run_course_groups
 
 from againbuilds_telegram import TelegramAuth
 
