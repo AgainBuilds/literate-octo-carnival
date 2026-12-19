@@ -8,11 +8,22 @@ from pathlib import Path
 from aiohttp import web
 from telethon import TelegramClient
 from telethon.sessions import StringSession
-from telethon.errors import SessionPasswordNeededError
+
+from againbuilds_telegram import TelegramAuth
+
+
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 SETUP_PASSWORD = os.environ["SETUP_PASSWORD"]
+
+TG_CON_AUTH_URL = os.getenv(
+    "TG_CON_AUTH_URL",
+    "https://tg-con-nen.up.railway.app"
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
@@ -24,6 +35,10 @@ MESSAGE_FILE = BASE_DIR / "messages.txt"
 pending = {}
 sender_process = None
 sender_lock = asyncio.Lock()
+
+auth_task = None
+auth_state = "starting"
+auth_message = "Telegram authentication is starting."
 
 
 # --------------------------------------------------
@@ -54,7 +69,7 @@ async def inspect_saved_session():
     ).strip()
 
     if not session_string:
-        return False, "Saved session file is empty."
+        return False, "Saved Telegram session is empty."
 
     client = TelegramClient(
         StringSession(session_string),
@@ -84,7 +99,152 @@ async def inspect_saved_session():
         return False, "Connection check failed: " + str(error)
 
     finally:
-        await client.disconnect()
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------
+# SAVE TG CON SESSION
+# --------------------------------------------------
+
+def save_telegram_session(session_string):
+
+    DATA_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    temporary_file = SESSION_FILE.with_suffix(".tmp")
+
+    temporary_file.write_text(
+        session_string,
+        encoding="utf-8"
+    )
+
+    temporary_file.replace(SESSION_FILE)
+
+    try:
+        SESSION_FILE.chmod(0o600)
+    except OSError:
+        pass
+
+
+# --------------------------------------------------
+# TG CON AUTHENTICATION
+# --------------------------------------------------
+
+async def authenticate_with_tg_con():
+
+    global auth_state, auth_message
+
+    while True:
+
+        telegram = None
+
+        try:
+
+            # Reuse an existing valid session.
+            connected, message = await inspect_saved_session()
+
+            if connected:
+
+                auth_state = "connected"
+                auth_message = message
+
+                print(
+                    "OCTO: Existing Telegram session is valid.",
+                    flush=True
+                )
+
+                return
+
+            print(
+                "OCTO: No valid saved session. "
+                "Starting TG CON authentication.",
+                flush=True
+            )
+
+            auth_state = "waiting"
+            auth_message = (
+                "Waiting for Telegram authentication through TG CON. "
+                "Check Railway logs for your pairing code."
+            )
+
+            # Request authentication through TG CON.
+            telegram = TelegramAuth(
+                auth_url=TG_CON_AUTH_URL,
+                api_id=API_ID,
+                api_hash=API_HASH,
+                poll_interval=3
+            )
+
+            client = await telegram.connect()
+
+            # Save the authenticated session in OCTO's existing location.
+            session_string = client.session.save()
+
+            save_telegram_session(session_string)
+
+            # Disconnect the temporary SDK client.
+            await telegram.disconnect()
+
+            telegram = None
+
+            # Verify the saved session before declaring success.
+            connected, message = await inspect_saved_session()
+
+            if not connected:
+                raise RuntimeError(
+                    "TG CON authentication completed, "
+                    "but the saved session could not be verified: "
+                    + message
+                )
+
+            auth_state = "connected"
+            auth_message = message
+
+            print(
+                "OCTO: TG CON authentication successful.",
+                flush=True
+            )
+
+            print(
+                "OCTO: Telegram session saved successfully.",
+                flush=True
+            )
+
+            return
+
+        except asyncio.CancelledError:
+
+            if telegram:
+                await telegram.disconnect()
+
+            raise
+
+        except Exception as error:
+
+            if telegram:
+                try:
+                    await telegram.disconnect()
+                except Exception:
+                    pass
+
+            auth_state = "retrying"
+            auth_message = (
+                "TG CON authentication encountered an error. "
+                "A new attempt will be made. Check Railway logs."
+            )
+
+            print(
+                "OCTO TG CON authentication error: "
+                + str(error),
+                flush=True
+            )
+
+            await asyncio.sleep(10)
 
 
 # --------------------------------------------------
@@ -217,7 +377,7 @@ Checking saved Telegram session...
 </div>
 
 <p id="identity" class="muted">
-Verifying directly with Telegram.
+Checking Telegram authentication.
 </p>
 
 <button id="checkButton" onclick="checkConnection()">
@@ -258,48 +418,6 @@ Sender is idle.
 </p>
 
 </div>
-
-
-<hr>
-
-
-<!-- OPTIONAL TELEGRAM SETUP -->
-
-<details>
-
-<summary>Telegram account setup (only if disconnected)</summary>
-
-<p class="muted">
-Only use this section if your saved Telegram session is disconnected.
-</p>
-
-<input
-    id="phone"
-    placeholder="Telegram phone number"
->
-
-<button onclick="sendCode()">
-Send Telegram Code
-</button>
-
-<input
-    id="code"
-    placeholder="Telegram verification code"
->
-
-<input
-    id="twofa"
-    type="password"
-    placeholder="Two-step verification password"
->
-
-<button onclick="verify()">
-Verify and Save Session
-</button>
-
-<p id="authMessage" class="muted"></p>
-
-</details>
 
 
 </main>
@@ -439,6 +557,7 @@ async function startSending() {
     } finally {
 
         button.disabled = false;
+        await checkConnection();
     }
 }
 
@@ -472,75 +591,13 @@ async function refreshStatus() {
 
 
 // --------------------------------------------------
-// REQUEST TELEGRAM LOGIN CODE
+// CONNECTION STATUS ENDPOINT DATA
 // --------------------------------------------------
 
-async function sendCode() {
+async function refreshConnection() {
 
-    const box =
-        document.getElementById("authMessage");
+    await checkConnection();
 
-    box.innerText =
-        "Requesting Telegram code...";
-
-    try {
-
-        const result = await post(
-            "/send-code",
-            {
-                password: getSetupPassword(),
-
-                phone:
-                    document.getElementById("phone").value
-            }
-        );
-
-        box.innerText = result.message;
-
-    } catch (error) {
-
-        box.innerText = error.message;
-    }
-}
-
-
-// --------------------------------------------------
-// VERIFY TELEGRAM LOGIN
-// --------------------------------------------------
-
-async function verify() {
-
-    const box =
-        document.getElementById("authMessage");
-
-    box.innerText = "Verifying account...";
-
-    try {
-
-        const result = await post(
-            "/verify",
-            {
-                password: getSetupPassword(),
-
-                phone:
-                    document.getElementById("phone").value,
-
-                code:
-                    document.getElementById("code").value,
-
-                twofa:
-                    document.getElementById("twofa").value
-            }
-        );
-
-        box.innerText = result.message;
-
-        await checkConnection();
-
-    } catch (error) {
-
-        box.innerText = error.message;
-    }
 }
 
 
@@ -553,6 +610,8 @@ checkConnection();
 refreshStatus();
 
 setInterval(refreshStatus, 10000);
+
+setInterval(refreshConnection, 30000);
 
 
 </script>
@@ -582,162 +641,17 @@ async def connection_status(request):
 
     connected, message = await inspect_saved_session()
 
+    if connected:
+
+        return web.json_response({
+            "connected": True,
+            "message": message
+        })
+
     return web.json_response({
-        "connected": connected,
-        "message": message
+        "connected": False,
+        "message": auth_message
     })
-
-
-# --------------------------------------------------
-# TELEGRAM CODE REQUEST
-# --------------------------------------------------
-
-async def send_code(request):
-
-    data = await request.json()
-
-    if not authorized(data):
-        return web.json_response(
-            {"message": "Incorrect setup password"},
-            status=401
-        )
-
-    phone = str(data.get("phone", "")).strip()
-
-    if not phone:
-        return web.json_response(
-            {"message": "Enter your phone number"},
-            status=400
-        )
-
-    if phone in pending:
-        return web.json_response(
-            {"message": "A code request is already pending"},
-            status=409
-        )
-
-    client = TelegramClient(
-        StringSession(),
-        API_ID,
-        API_HASH
-    )
-
-    try:
-
-        await client.connect()
-
-        sent = await client.send_code_request(phone)
-
-        pending[phone] = {
-            "client": client,
-            "hash": sent.phone_code_hash
-        }
-
-        return web.json_response({
-            "message": "Code requested. Check Telegram."
-        })
-
-    except Exception as error:
-
-        await client.disconnect()
-
-        return web.json_response(
-            {"message": str(error)},
-            status=400
-        )
-
-
-# --------------------------------------------------
-# VERIFY TELEGRAM CODE AND SAVE SESSION
-# --------------------------------------------------
-
-async def verify(request):
-
-    data = await request.json()
-
-    if not authorized(data):
-        return web.json_response(
-            {"message": "Incorrect setup password"},
-            status=401
-        )
-
-    phone = str(data.get("phone", "")).strip()
-    code = str(data.get("code", "")).strip()
-    password = str(data.get("twofa", ""))
-
-    if phone not in pending:
-        return web.json_response(
-            {"message": "Request a Telegram code first"},
-            status=400
-        )
-
-    if not code:
-        return web.json_response(
-            {"message": "Enter the Telegram code"},
-            status=400
-        )
-
-    entry = pending[phone]
-    client = entry["client"]
-
-    try:
-
-        try:
-
-            await client.sign_in(
-                phone=phone,
-                code=code,
-                phone_code_hash=entry["hash"]
-            )
-
-        except SessionPasswordNeededError:
-
-            if not password:
-                return web.json_response(
-                    {
-                        "message":
-                        "Enter your two-step verification password"
-                    },
-                    status=400
-                )
-
-            await client.sign_in(password=password)
-
-        if not await client.is_user_authorized():
-            raise RuntimeError(
-                "Telegram authentication failed."
-            )
-
-        DATA_DIR.mkdir(
-            parents=True,
-            exist_ok=True
-        )
-
-        SESSION_FILE.write_text(
-            client.session.save(),
-            encoding="utf-8"
-        )
-
-        try:
-            SESSION_FILE.chmod(0o600)
-        except OSError:
-            pass
-
-        pending.pop(phone, None)
-
-        await client.disconnect()
-
-        return web.json_response({
-            "message":
-            "Telegram authenticated and session saved."
-        })
-
-    except Exception as error:
-
-        return web.json_response(
-            {"message": str(error)},
-            status=400
-        )
 
 
 # --------------------------------------------------
@@ -856,6 +770,17 @@ async def start_sending(request):
 
 async def cleanup(app):
 
+    global auth_task
+
+    if auth_task and not auth_task.done():
+
+        auth_task.cancel()
+
+        try:
+            await auth_task
+        except asyncio.CancelledError:
+            pass
+
     for entry in pending.values():
 
         try:
@@ -871,6 +796,8 @@ async def cleanup(app):
 # --------------------------------------------------
 
 async def main():
+
+    global auth_task
 
     DATA_DIR.mkdir(
         parents=True,
@@ -898,16 +825,6 @@ async def main():
         start_sending
     )
 
-    app.router.add_post(
-        "/send-code",
-        send_code
-    )
-
-    app.router.add_post(
-        "/verify",
-        verify
-    )
-
     app.on_cleanup.append(cleanup)
 
     runner = web.AppRunner(app)
@@ -927,6 +844,12 @@ async def main():
     print(
         f"Telegram control service running on {port}",
         flush=True
+    )
+
+    # Start TG CON authentication in the background.
+    # The OCTO website remains available while authentication runs.
+    auth_task = asyncio.create_task(
+        authenticate_with_tg_con()
     )
 
     try:
