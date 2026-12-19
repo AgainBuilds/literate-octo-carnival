@@ -27,12 +27,23 @@ sender_process = None
 sender_lock = asyncio.Lock()
 
 
+# --------------------------------------------------
+# PASSWORD VALIDATION
+# --------------------------------------------------
+
 def authorized(data):
-    return hmac.compare_digest(
-        str(data.get("password", "")),
-        SETUP_PASSWORD
+    supplied = str(data.get("password", "")).strip()
+    expected = SETUP_PASSWORD.strip()
+
+    return bool(supplied) and hmac.compare_digest(
+        supplied,
+        expected
     )
 
+
+# --------------------------------------------------
+# TELEGRAM SESSION CHECK
+# --------------------------------------------------
 
 async def inspect_saved_session():
 
@@ -77,6 +88,10 @@ async def inspect_saved_session():
         await client.disconnect()
 
 
+# --------------------------------------------------
+# MESSAGE VALIDATION
+# --------------------------------------------------
+
 def validate_messages():
 
     if not MESSAGE_FILE.exists():
@@ -113,14 +128,21 @@ def validate_messages():
         raise RuntimeError("messages.txt is empty.")
 
 
+# --------------------------------------------------
+# WEB INTERFACE
+# --------------------------------------------------
+
 HTML = """
 <!DOCTYPE html>
 <html>
 <head>
+
 <meta name="viewport" content="width=device-width, initial-scale=1">
+
 <title>Telegram Announcement Control</title>
 
 <style>
+
 body {
     background: #101827;
     color: white;
@@ -182,13 +204,19 @@ hr {
     border-top: 1px solid #344054;
     margin: 24px 0;
 }
+
 </style>
+
 </head>
 
 <body>
+
 <main>
 
 <h2>Telegram Announcement Control</h2>
+
+
+<!-- TELEGRAM CONNECTION -->
 
 <div class="panel">
 
@@ -208,6 +236,9 @@ Check Connection
 
 </div>
 
+
+<!-- ANNOUNCEMENT SENDER -->
+
 <div class="panel">
 
 <h3>Announcement Sender</h3>
@@ -217,10 +248,17 @@ Sending starts only when you press the button.
 It will not start automatically after deployment.
 </p>
 
+<input
+    id="password"
+    type="password"
+    placeholder="Enter setup password"
+    autocomplete="current-password"
+>
+
 <button
-id="startButton"
-onclick="startSending()"
-disabled
+    id="startButton"
+    onclick="startSending()"
+    disabled
 >
 Start Sending
 </button>
@@ -231,27 +269,39 @@ Sender is idle.
 
 </div>
 
+
 <hr>
+
+
+<!-- OPTIONAL TELEGRAM SETUP -->
 
 <details>
 
 <summary>Telegram account setup (only if disconnected)</summary>
 
-<input id="password" type="password"
-placeholder="Setup password">
+<p class="muted">
+Only use this section if your saved Telegram session is disconnected.
+</p>
 
-<input id="phone"
-placeholder="Telegram phone number">
+<input
+    id="phone"
+    placeholder="Telegram phone number"
+>
 
 <button onclick="sendCode()">
 Send Telegram Code
 </button>
 
-<input id="code"
-placeholder="Telegram verification code">
+<input
+    id="code"
+    placeholder="Telegram verification code"
+>
 
-<input id="twofa" type="password"
-placeholder="Two-step verification password">
+<input
+    id="twofa"
+    type="password"
+    placeholder="Two-step verification password"
+>
 
 <button onclick="verify()">
 Verify and Save Session
@@ -261,17 +311,26 @@ Verify and Save Session
 
 </details>
 
+
 </main>
 
+
 <script>
+
+
+// --------------------------------------------------
+// GENERAL POST REQUEST
+// --------------------------------------------------
 
 async function post(path, payload) {
 
     const response = await fetch(path, {
         method: "POST",
+
         headers: {
             "Content-Type": "application/json"
         },
+
         body: JSON.stringify(payload)
     });
 
@@ -286,6 +345,22 @@ async function post(path, payload) {
     return result;
 }
 
+
+// --------------------------------------------------
+// PASSWORD VALUE
+// --------------------------------------------------
+
+function getSetupPassword() {
+
+    return document
+        .getElementById("password")
+        .value;
+}
+
+
+// --------------------------------------------------
+// CHECK TELEGRAM CONNECTION
+// --------------------------------------------------
 
 async function checkConnection() {
 
@@ -337,6 +412,10 @@ async function checkConnection() {
 }
 
 
+// --------------------------------------------------
+// START SENDING
+// --------------------------------------------------
+
 async function startSending() {
 
     const button =
@@ -355,8 +434,7 @@ async function startSending() {
         const result = await post(
             "/start-sending",
             {
-                password:
-                    document.getElementById("password").value
+                password: getSetupPassword()
             }
         );
 
@@ -374,6 +452,10 @@ async function startSending() {
     }
 }
 
+
+// --------------------------------------------------
+// SENDER STATUS
+// --------------------------------------------------
 
 async function refreshStatus() {
 
@@ -399,6 +481,10 @@ async function refreshStatus() {
 }
 
 
+// --------------------------------------------------
+// REQUEST TELEGRAM LOGIN CODE
+// --------------------------------------------------
+
 async function sendCode() {
 
     const box =
@@ -412,8 +498,7 @@ async function sendCode() {
         const result = await post(
             "/send-code",
             {
-                password:
-                    document.getElementById("password").value,
+                password: getSetupPassword(),
 
                 phone:
                     document.getElementById("phone").value
@@ -429,6 +514,10 @@ async function sendCode() {
 }
 
 
+// --------------------------------------------------
+// VERIFY TELEGRAM LOGIN
+// --------------------------------------------------
+
 async function verify() {
 
     const box =
@@ -441,8 +530,7 @@ async function verify() {
         const result = await post(
             "/verify",
             {
-                password:
-                    document.getElementById("password").value,
+                password: getSetupPassword(),
 
                 phone:
                     document.getElementById("phone").value,
@@ -466,16 +554,27 @@ async function verify() {
 }
 
 
+// --------------------------------------------------
+// INITIAL PAGE LOAD
+// --------------------------------------------------
+
 checkConnection();
+
 refreshStatus();
 
 setInterval(refreshStatus, 10000);
 
+
 </script>
+
 </body>
 </html>
 """
 
+
+# --------------------------------------------------
+# HOME PAGE
+# --------------------------------------------------
 
 async def home(request):
 
@@ -484,6 +583,10 @@ async def home(request):
         content_type="text/html"
     )
 
+
+# --------------------------------------------------
+# CONNECTION STATUS ENDPOINT
+# --------------------------------------------------
 
 async def connection_status(request):
 
@@ -494,6 +597,10 @@ async def connection_status(request):
         "message": message
     })
 
+
+# --------------------------------------------------
+# TELEGRAM CODE REQUEST
+# --------------------------------------------------
 
 async def send_code(request):
 
@@ -549,6 +656,10 @@ async def send_code(request):
             status=400
         )
 
+
+# --------------------------------------------------
+# VERIFY TELEGRAM CODE AND SAVE SESSION
+# --------------------------------------------------
 
 async def verify(request):
 
@@ -639,6 +750,10 @@ async def verify(request):
         )
 
 
+# --------------------------------------------------
+# SENDER STATUS
+# --------------------------------------------------
+
 async def sender_status(request):
 
     if sender_process is None:
@@ -664,6 +779,10 @@ async def sender_status(request):
         f"Sender stopped (exit code {code}). Check Railway logs."
     })
 
+
+# --------------------------------------------------
+# START SENDER
+# --------------------------------------------------
 
 async def start_sending(request):
 
@@ -741,6 +860,10 @@ async def start_sending(request):
         })
 
 
+# --------------------------------------------------
+# CLEANUP
+# --------------------------------------------------
+
 async def cleanup(app):
 
     for entry in pending.values():
@@ -752,6 +875,10 @@ async def cleanup(app):
 
     pending.clear()
 
+
+# --------------------------------------------------
+# APPLICATION STARTUP
+# --------------------------------------------------
 
 async def main():
 
@@ -765,22 +892,27 @@ async def main():
     )
 
     app.router.add_get("/", home)
+
     app.router.add_get(
         "/connection-status",
         connection_status
     )
+
     app.router.add_get(
         "/sender-status",
         sender_status
     )
+
     app.router.add_post(
         "/start-sending",
         start_sending
     )
+
     app.router.add_post(
         "/send-code",
         send_code
     )
+
     app.router.add_post(
         "/verify",
         verify
