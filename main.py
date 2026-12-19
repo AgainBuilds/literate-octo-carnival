@@ -1,5 +1,6 @@
 
 import os
+import sys
 import hmac
 import asyncio
 from pathlib import Path
@@ -14,15 +15,51 @@ API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 SETUP_PASSWORD = os.environ["SETUP_PASSWORD"]
 
+BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SESSION_FILE = DATA_DIR / "telegram_session.txt"
+SENDER_FILE = BASE_DIR / "send_messages.py"
+MESSAGE_FILE = BASE_DIR / "messages.txt"
 
 pending = {}
+sender_process = None
+sender_lock = asyncio.Lock()
 
 
 def authorized(data):
     supplied = str(data.get("password", ""))
     return hmac.compare_digest(supplied, SETUP_PASSWORD)
+
+
+def validate_messages():
+    if not MESSAGE_FILE.exists():
+        raise RuntimeError("messages.txt was not found.")
+
+    content = MESSAGE_FILE.read_text(encoding="utf-8").lower()
+
+    blocked_terms = (
+        "disciplinary pending",
+        "disciplinary flag",
+        "remove the flag",
+        "flags removed",
+        "removed immediately",
+        "avoid attending hearing",
+        "pay after",
+        "graduation audition",
+    )
+
+    found = [term for term in blocked_terms if term in content]
+
+    if found:
+        raise RuntimeError(
+            "messages.txt contains claims about removing disciplinary "
+            "records/hearings or payment for those outcomes. Remove those "
+            "messages and keep announcements limited to legitimate "
+            "academic support before starting."
+        )
+
+    if not content.strip():
+        raise RuntimeError("messages.txt is empty.")
 
 
 HTML = """
@@ -39,8 +76,8 @@ body {
     padding: 25px;
 }
 main {
-    max-width: 420px;
-    margin: 40px auto;
+    max-width: 440px;
+    margin: 35px auto;
 }
 input, button {
     width: 100%;
@@ -54,10 +91,24 @@ button {
     background: #229ED9;
     color: white;
     font-weight: bold;
+    cursor: pointer;
 }
-#message {
-    margin-top: 15px;
+button:disabled {
+    opacity: .55;
+}
+hr {
+    border: 0;
+    border-top: 1px solid #344054;
+    margin: 22px 0;
+}
+#message, #sendStatus {
+    margin-top: 14px;
     overflow-wrap: anywhere;
+    line-height: 1.5;
+}
+.warning {
+    color: #ffcc80;
+    font-size: 13px;
 }
 </style>
 </head>
@@ -68,7 +119,6 @@ button {
 
 <input id="password" type="password" placeholder="Setup password">
 <input id="phone" placeholder="Telegram phone number">
-
 <button onclick="sendCode()">Send Telegram Code</button>
 
 <hr>
@@ -76,8 +126,16 @@ button {
 <input id="code" placeholder="Telegram verification code">
 <input id="twofa" type="password"
 placeholder="Two-step verification password (if enabled)">
-
 <button onclick="verify()">Verify and Save Session</button>
+
+<hr>
+
+<h3>Announcement Sender</h3>
+<p class="warning">
+Sending is manual. It will not start automatically after a deployment or restart.
+</p>
+<button id="startButton" onclick="startSending()">Start Sending</button>
+<p id="sendStatus">Checking sender status...</p>
 
 <p id="message"></p>
 </main>
@@ -99,13 +157,19 @@ async function request(path, payload) {
     return result;
 }
 
+function passwordPayload() {
+    return {
+        password: document.getElementById("password").value
+    };
+}
+
 async function sendCode() {
     const message = document.getElementById("message");
     message.innerText = "Requesting Telegram code...";
 
     try {
         const result = await request("/send-code", {
-            password: document.getElementById("password").value,
+            ...passwordPayload(),
             phone: document.getElementById("phone").value
         });
         message.innerText = result.message;
@@ -120,16 +184,54 @@ async function verify() {
 
     try {
         const result = await request("/verify", {
-            password: document.getElementById("password").value,
+            ...passwordPayload(),
             phone: document.getElementById("phone").value,
             code: document.getElementById("code").value,
             twofa: document.getElementById("twofa").value
         });
         message.innerText = result.message;
+        refreshStatus();
     } catch (e) {
         message.innerText = e.message;
     }
 }
+
+async function startSending() {
+    const button = document.getElementById("startButton");
+    const status = document.getElementById("sendStatus");
+
+    button.disabled = true;
+    status.innerText = "Starting sender...";
+
+    try {
+        const result = await request(
+            "/start-sending",
+            passwordPayload()
+        );
+        status.innerText = result.message;
+        refreshStatus();
+    } catch (e) {
+        status.innerText = e.message;
+    } finally {
+        button.disabled = false;
+    }
+}
+
+async function refreshStatus() {
+    try {
+        const response = await fetch("/sender-status");
+        const result = await response.json();
+
+        document.getElementById("sendStatus").innerText =
+            result.message;
+    } catch (_) {
+        document.getElementById("sendStatus").innerText =
+            "Could not read sender status.";
+    }
+}
+
+refreshStatus();
+setInterval(refreshStatus, 10000);
 </script>
 </body>
 </html>
@@ -230,7 +332,10 @@ async def verify(request):
         except SessionPasswordNeededError:
             if not password:
                 return web.json_response(
-                    {"message": "Enter your two-step verification password"},
+                    {
+                        "message":
+                        "Enter your two-step verification password"
+                    },
                     status=400
                 )
 
@@ -255,7 +360,9 @@ async def verify(request):
         await client.disconnect()
 
         return web.json_response({
-            "message": "Telegram authenticated. Session saved successfully. No groups were joined."
+            "message":
+            "Telegram authenticated. Session saved successfully. "
+            "No groups were joined."
         })
 
     except Exception as error:
@@ -263,6 +370,89 @@ async def verify(request):
             {"message": str(error)},
             status=400
         )
+
+
+async def sender_status(request):
+    if sender_process is None:
+        return web.json_response({
+            "running": False,
+            "message": "Sender is idle."
+        })
+
+    code = sender_process.returncode
+
+    if code is None:
+        return web.json_response({
+            "running": True,
+            "message":
+            "Sender is running. See Railway deployment logs "
+            "for delivery progress."
+        })
+
+    return web.json_response({
+        "running": False,
+        "message":
+        f"Last sender process exited with code {code}. "
+        "Check Railway logs."
+    })
+
+
+async def start_sending(request):
+    global sender_process
+
+    data = await request.json()
+
+    if not authorized(data):
+        return web.json_response(
+            {"message": "Incorrect setup password"},
+            status=401
+        )
+
+    async with sender_lock:
+        if (
+            sender_process is not None
+            and sender_process.returncode is None
+        ):
+            return web.json_response({
+                "message": "The sender is already running."
+            }, status=409)
+
+        if not SESSION_FILE.exists():
+            return web.json_response({
+                "message":
+                "No saved Telegram session. Authenticate first."
+            }, status=400)
+
+        if not SENDER_FILE.exists():
+            return web.json_response({
+                "message":
+                "send_messages.py was not found in the repository root."
+            }, status=500)
+
+        try:
+            validate_messages()
+
+            sender_process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                str(SENDER_FILE),
+                cwd=str(BASE_DIR)
+            )
+
+        except Exception as error:
+            return web.json_response(
+                {"message": str(error)},
+                status=400
+            )
+
+        print(
+            "Manual announcement sender started from the web control.",
+            flush=True
+        )
+
+        return web.json_response({
+            "message":
+            "Sender started. Follow delivery progress in Railway logs."
+        })
 
 
 async def cleanup(app):
@@ -283,6 +473,8 @@ async def main():
     app.router.add_get("/", home)
     app.router.add_post("/send-code", send_code)
     app.router.add_post("/verify", verify)
+    app.router.add_post("/start-sending", start_sending)
+    app.router.add_get("/sender-status", sender_status)
 
     app.on_cleanup.append(cleanup)
 
@@ -294,7 +486,11 @@ async def main():
 
     await site.start()
 
-    print(f"Telegram authentication service running on {port}", flush=True)
+    print(
+        f"Telegram authentication and sender control service "
+        f"running on {port}",
+        flush=True
+    )
 
     try:
         await asyncio.Event().wait()
