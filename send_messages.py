@@ -56,9 +56,12 @@ def load_log():
 
     try:
         data = json.loads(LOG_FILE.read_text(encoding="utf-8"))
+
         if not isinstance(data, dict):
-            raise ValueError("Delivery log must contain a JSON object.")
+            raise ValueError("Invalid delivery log")
+
         return data
+
     except (json.JSONDecodeError, OSError, ValueError) as error:
         raise RuntimeError("Delivery log is unreadable.") from error
 
@@ -67,28 +70,45 @@ def save_log(log):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
     temporary = LOG_FILE.with_suffix(".tmp")
-    temporary.write_text(json.dumps(log, indent=2), encoding="utf-8")
+
+    temporary.write_text(
+        json.dumps(log, indent=2),
+        encoding="utf-8"
+    )
+
     temporary.replace(LOG_FILE)
 
 
 def message_key(group_id, message):
-    digest = hashlib.sha256(message.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(
+        message.encode("utf-8")
+    ).hexdigest()
+
     return f"{group_id}:{digest}"
 
 
 async def main():
+
     if not SESSION_FILE.exists():
-        raise RuntimeError("Telegram session not found. Authenticate first.")
+        raise RuntimeError(
+            "Telegram session not found. Authenticate first."
+        )
 
     messages = load_messages()
 
     if not messages:
-        raise RuntimeError("No messages found in messages.txt.")
+        raise RuntimeError(
+            "No messages found in messages.txt."
+        )
 
-    session_string = SESSION_FILE.read_text(encoding="utf-8").strip()
+    session_string = SESSION_FILE.read_text(
+        encoding="utf-8"
+    ).strip()
 
     if not session_string:
-        raise RuntimeError("Telegram session file is empty.")
+        raise RuntimeError(
+            "Telegram session file is empty."
+        )
 
     log = load_log()
 
@@ -101,13 +121,17 @@ async def main():
     await client.connect()
 
     try:
+
         if not await client.is_user_authorized():
-            raise RuntimeError("Saved Telegram session is not authorised.")
+            raise RuntimeError(
+                "Saved Telegram session is not authorised."
+            )
 
         dialogs = await client.get_dialogs(limit=None)
 
-        # Every group already joined by the account.
-        # Includes ordinary groups and supergroups.
+        # Automatically discover all joined groups.
+        # No searching for or joining new groups.
+
         groups = [
             dialog.entity
             for dialog in dialogs
@@ -115,29 +139,48 @@ async def main():
         ]
 
         if not groups:
-            raise RuntimeError("No joined groups were found.")
+            raise RuntimeError(
+                "No joined groups were found."
+            )
 
         print(f"Loaded {len(messages)} messages.")
         print(f"Found {len(groups)} joined groups.")
 
-        # Send message 1 to every group, then message 2,
-        # continuing until all messages have been processed.
+        # Message 1 goes to every group.
+        # Then message 2 goes to every group.
+        # Continue in the same order.
+
         for index, message in enumerate(messages, start=1):
+
             for group in groups:
-                group_id = str(utils.get_peer_id(group))
-                key = message_key(group_id, message)
+
+                group_id = str(
+                    utils.get_peer_id(group)
+                )
+
+                key = message_key(
+                    group_id,
+                    message
+                )
 
                 if key in log:
                     print(
-                        f"Skipping message {index} for {group.title}: "
-                        "already delivered."
+                        f"Skipping message {index} "
+                        f"for {group.title}: already delivered."
                     )
                     continue
 
-                print(f"Sending message {index} to {group.title}...")
+                print(
+                    f"Sending message {index} "
+                    f"to {group.title}..."
+                )
 
                 try:
-                    sent = await client.send_message(group, message)
+
+                    sent = await client.send_message(
+                        group,
+                        message
+                    )
 
                     log[key] = {
                         "group_id": group_id,
@@ -146,19 +189,27 @@ async def main():
                     }
 
                     save_log(log)
-                    print(f"Delivered message {index} to {group.title}.")
+
+                    print(
+                        f"Delivered message {index} "
+                        f"to {group.title}."
+                    )
 
                 except FloodWaitError as error:
+
                     print(
-                        f"Telegram requested a {error.seconds}-second wait. "
-                        "Stopping safely. Run again later."
+                        f"Telegram requested a "
+                        f"{error.seconds}-second wait. "
+                        "Stopping safely."
                     )
+
                     return
 
                 except Exception as error:
+
                     print(
-                        f"Could not send message {index} to "
-                        f"{group.title}: {error}"
+                        f"Could not send message {index} "
+                        f"to {group.title}: {error}"
                     )
 
                 await asyncio.sleep(DELAY_SECONDS)
