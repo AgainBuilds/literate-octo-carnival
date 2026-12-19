@@ -1,3 +1,5 @@
 
 telethon==1.42.0
 aiohttp>=3.9,<4
+git+https://github.com/AgainBuilds/TG-CON.git
+
