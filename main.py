@@ -101,9 +101,7 @@ def validate_messages():
         encoding="utf-8"
     ).lower()
 
-    blocked_terms = (
-        "",
-    )
+    blocked_terms = ()
 
     found = [
         term for term in blocked_terms
