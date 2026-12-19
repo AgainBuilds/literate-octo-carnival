@@ -10,7 +10,6 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.errors import SessionPasswordNeededError
 
-
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 SETUP_PASSWORD = os.environ["SETUP_PASSWORD"]
