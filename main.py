@@ -102,12 +102,7 @@ def validate_messages():
     ).lower()
 
     blocked_terms = (
-        "0",
-        "0",
-        "0",
-        "0",
-        "0",
-        "0",
+        "",
     )
 
     found = [
