@@ -129,9 +129,6 @@ async def main():
 
         dialogs = await client.get_dialogs(limit=None)
 
-        # Automatically discover all joined groups.
-        # No searching for or joining new groups.
-
         groups = [
             dialog.entity
             for dialog in dialogs
@@ -145,10 +142,6 @@ async def main():
 
         print(f"Loaded {len(messages)} messages.")
         print(f"Found {len(groups)} joined groups.")
-
-        # Message 1 goes to every group.
-        # Then message 2 goes to every group.
-        # Continue in the same order.
 
         for index, message in enumerate(messages, start=1):
 
@@ -195,6 +188,9 @@ async def main():
                         f"to {group.title}."
                     )
 
+                    # Delay only after a successful delivery.
+                    await asyncio.sleep(DELAY_SECONDS)
+
                 except FloodWaitError as error:
 
                     print(
@@ -212,7 +208,12 @@ async def main():
                         f"to {group.title}: {error}"
                     )
 
-                await asyncio.sleep(DELAY_SECONDS)
+                    print(
+                        f"Skipping {group.title}. "
+                        "Moving to the next group immediately."
+                    )
+
+                    continue
 
         print("Announcement sequence completed.")
 
